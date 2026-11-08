@@ -77,3 +77,7 @@ jspm_packages/
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
 .vite/
+
+# Build output
+dist/
+dist-single/

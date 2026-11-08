@@ -1,4 +1,4 @@
-.PHONY: all run dist install clean
+.PHONY: all run dist dist-single install clean
 
 INSTALL_DIR := A:/obs-raw
 
@@ -13,6 +13,9 @@ run: node_modules
 dist: node_modules
 	npm run build
 
+dist-single: node_modules
+	npm run build:single
+
 install: dist
 	mkdir -p "$(INSTALL_DIR)"
 	rm -rf "$(INSTALL_DIR)/assets"
@@ -20,4 +23,4 @@ install: dist
 	cp dist/index.html "$(INSTALL_DIR)/index.html"
 
 clean:
-	rm -rf dist node_modules
+	rm -rf dist dist-single node_modules
