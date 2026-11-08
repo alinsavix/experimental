@@ -3,34 +3,59 @@ Backblaze Status GUI
 A simple GUI application to monitor Backblaze backup status
 """
 
+import os
+import queue
 import threading
 import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import scrolledtext, ttk
+from tkinter import ttk
 
 from backblaze_client import BackblazeClient
+from backlog_analysis import AnalysisCancelled, BacklogAnalyzer
 
 
 class BackblazeStatusGUI:
+    MAX_DISPLAY_ROWS = 2000
+
     def __init__(self, root, debug=False):
         self.root = root
         self.debug = debug
         self.root.title("Backblaze Backup Status Monitor")
-        self.root.geometry("900x700")
+        self.root.geometry("1050x850")
 
         self.bz_client = BackblazeClient()
         self.refresh_interval = 10000  # 10 seconds
         self.size_fetch_active = False  # Track if size fetching is active
         self.file_size_cache = {}  # Cache file sizes by path
-        self.last_file_mtime = None  # Track last modification time of bzlist file
+        self._report_signature = None
+        self._refresh_after = None
+        self._refresh_active = False
+        self._events = queue.Queue()
+        self._analysis_cancel = threading.Event()
+        self._analysis_active = False
+        self._analysis_result = None
+        self._sample_files = []
+        self._sample_report = {}
+        self._work_files = []
+        self._work_report = {}
         self._sort_column = None
         self._sort_reverse = False
-        self._all_files = []  # Sample of the pending list; the tree shows a filtered view
+        self._all_files = []  # Selected source; the tree shows a filtered view.
         self._last_status_info = {}
         self._testimony = {}  # Backblaze's own backlog totals (see parse_host_testimony)
+        self._tree_paths = {}
+        self._page = 0
+        self._selected_source = None
+        self._query_generation = 0
+        self._query_active = False
+        self._query_after = None
+        self._analyzer = BacklogAnalyzer(self.bz_client.bz_data_path) if self.bz_client.bz_data_path else None
 
         self.setup_ui()
+        self.root.protocol('WM_DELETE_WINDOW', self.close)
+        self._poll_after = self.root.after(100, self._poll_events)
+        threading.Thread(target=self._load_cached_worker, daemon=True).start()
         self.update_status()
 
     def setup_ui(self):
@@ -70,9 +95,22 @@ class BackblazeStatusGUI:
         self.pending_label = ttk.Label(status_frame, text="0 files")
         self.pending_label.grid(row=4, column=1, sticky=tk.W, pady=2)
 
-        ttk.Label(status_frame, text="Last Updated:").grid(row=5, column=0, sticky=tk.W, pady=2)
+        ttk.Label(status_frame, text="App Refreshed:").grid(row=5, column=0, sticky=tk.W, pady=2)
         self.last_update_label = ttk.Label(status_frame, text="Never")
         self.last_update_label.grid(row=5, column=1, sticky=tk.W, pady=2)
+
+        ttk.Label(status_frame, text="Backblaze Reports:").grid(row=6, column=0, sticky=tk.NW, pady=2)
+        self.report_age_label = ttk.Label(status_frame, text="Unavailable", wraplength=800, justify=tk.LEFT)
+        self.report_age_label.grid(row=6, column=1, sticky=tk.W, pady=2)
+
+        self.volume_tree = ttk.Treeview(status_frame, columns=('drive', 'files', 'bytes', 'analyzed'),
+                                        show='headings', height=4, selectmode='none')
+        for column, title, width in [('drive', 'Drive', 160), ('files', 'Remaining files', 180),
+                                      ('bytes', 'Remaining size', 180),
+                                      ('analyzed', 'Filtered snapshot files', 180)]:
+            self.volume_tree.heading(column, text=title)
+            self.volume_tree.column(column, width=width)
+        self.volume_tree.grid(row=7, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(6, 0))
 
         # Control buttons
         button_frame = ttk.Frame(main_frame)
@@ -100,19 +138,41 @@ class BackblazeStatusGUI:
                        variable=self.file_watch_mode).pack(side=tk.LEFT, padx=5)
 
         # Files list section
-        files_frame = ttk.LabelFrame(main_frame, text="Files Scheduled for Backup", padding="10")
+        files_frame = ttk.LabelFrame(main_frame, text="Backup Work List and Diagnostics", padding="10")
         files_frame.grid(row=2, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
         files_frame.columnconfigure(0, weight=1)
-        files_frame.rowconfigure(1, weight=1)
+        files_frame.rowconfigure(4, weight=1)
+
+        source_frame = ttk.Frame(files_frame)
+        source_frame.grid(row=0, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(0, 5))
+        ttk.Label(source_frame, text="Show:").pack(side=tk.LEFT, padx=(0, 5))
+        self.source_var = tk.StringVar(value="Backblaze work list")
+        source_combo = ttk.Combobox(source_frame, textvariable=self.source_var, state='readonly',
+                                    values=["Backblaze work list", "Backblaze sample", "Reconstructed candidates"], width=28)
+        source_combo.pack(side=tk.LEFT)
+        source_combo.bind('<<ComboboxSelected>>', self._select_source)
+        self.analyze_button = ttk.Button(source_frame, text="Reconstruct backlog",
+                                         command=self.start_analysis, state='disabled')
+        self.analyze_button.pack(side=tk.LEFT, padx=(15, 5))
+        self.cancel_button = ttk.Button(source_frame, text="Cancel analysis",
+                                        command=self.cancel_analysis, state='disabled')
+        self.cancel_button.pack(side=tk.LEFT, padx=5)
+        self.analysis_progress = ttk.Progressbar(source_frame, mode='indeterminate', length=80)
+        self.analysis_progress.pack(side=tk.LEFT, padx=5)
+        self.source_label = ttk.Label(files_frame, text="", wraplength=980, justify=tk.LEFT)
+        self.source_label.grid(row=1, column=0, columnspan=2, sticky=tk.W, pady=(0, 4))
+        self.analysis_label = ttk.Label(files_frame, text="Loading cached analysis...", wraplength=980,
+                                        justify=tk.LEFT)
+        self.analysis_label.grid(row=2, column=0, columnspan=2, sticky=tk.W, pady=(0, 5))
 
         # Search / filter box
         search_frame = ttk.Frame(files_frame)
-        search_frame.grid(row=0, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(0, 5))
+        search_frame.grid(row=3, column=0, columnspan=2, sticky=(tk.W, tk.E), pady=(0, 5))
         search_frame.columnconfigure(1, weight=1)
 
         ttk.Label(search_frame, text="Search:").grid(row=0, column=0, padx=(0, 5))
         self.search_var = tk.StringVar()
-        self.search_var.trace_add('write', lambda *_: self._populate_tree())
+        self.search_var.trace_add('write', self._on_search_changed)
         self.search_entry = ttk.Entry(search_frame, textvariable=self.search_var)
         self.search_entry.grid(row=0, column=1, sticky=(tk.W, tk.E))
         self.search_entry.bind('<Escape>', lambda e: self.search_var.set(''))
@@ -142,9 +202,20 @@ class BackblazeStatusGUI:
         hsb = ttk.Scrollbar(files_frame, orient="horizontal", command=self.tree.xview)
         self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
 
-        self.tree.grid(row=1, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
-        vsb.grid(row=1, column=1, sticky=(tk.N, tk.S))
-        hsb.grid(row=2, column=0, sticky=(tk.W, tk.E))
+        self.tree.grid(row=4, column=0, sticky=(tk.W, tk.E, tk.N, tk.S))
+        vsb.grid(row=4, column=1, sticky=(tk.N, tk.S))
+        hsb.grid(row=5, column=0, sticky=(tk.W, tk.E))
+
+        page_frame = ttk.Frame(files_frame)
+        page_frame.grid(row=6, column=0, columnspan=2, sticky=tk.W, pady=(5, 0))
+        self.previous_page_button = ttk.Button(page_frame, text="Previous page", state='disabled',
+                                               command=lambda: self._change_page(-1))
+        self.previous_page_button.pack(side=tk.LEFT)
+        self.next_page_button = ttk.Button(page_frame, text="Next page", state='disabled',
+                                           command=lambda: self._change_page(1))
+        self.next_page_button.pack(side=tk.LEFT, padx=5)
+        self.page_label = ttk.Label(page_frame, text="")
+        self.page_label.pack(side=tk.LEFT, padx=5)
 
         # Copy support
         self.tree.bind('<Control-c>', lambda e: self._copy_selected_paths())
@@ -186,49 +257,46 @@ class BackblazeStatusGUI:
         if not self.file_watch_mode.get():
             return True  # Normal auto-refresh mode
 
-        # File-watch mode: only refresh if bzlist_filesremaining.txt changed
-        import os
         bzlist_path = os.path.join(
             self.bz_client.bz_data_path or 'C:\\ProgramData\\Backblaze',
             'bzdata', 'bzreports', 'bzlist_filesremaining.txt'
         )
 
         try:
-            if os.path.exists(bzlist_path):
-                current_mtime = os.path.getmtime(bzlist_path)
-                if self.last_file_mtime is None or current_mtime != self.last_file_mtime:
-                    self.last_file_mtime = current_mtime
-                    return True
-        except:
-            pass
+            stat = os.stat(bzlist_path)
+            signature = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return True  # Fetch again so missing/inaccessible reports remain explicit.
+        changed = signature != self._report_signature
+        self._report_signature = signature
+        return changed
 
-        return False
+    def _schedule_refresh(self):
+        if self._refresh_after is not None:
+            self.root.after_cancel(self._refresh_after)
+        self._refresh_after = self.root.after(self.refresh_interval, self.update_status)
 
-    def update_status(self):
+    def update_status(self, force=False):
         """Update the status display"""
-        if not self.auto_refresh_var.get():
-            # Schedule next update even if not refreshing
-            self.root.after(self.refresh_interval, self.update_status)
+        if self._refresh_after is not None:
+            self.root.after_cancel(self._refresh_after)
+            self._refresh_after = None
+        if self._refresh_active:
+            return
+        if not force and not self.auto_refresh_var.get():
+            self._schedule_refresh()
             return
 
         # In file-watch mode, status always refreshes; only the file list is gated
-        full_refresh = self.should_refresh()
+        full_refresh = force or self.should_refresh()
 
+        self._refresh_active = True
         self.status_bar.config(text="Updating...")
         self.refresh_button.config(state='disabled')
 
         # Run update in separate thread to avoid blocking UI
         thread = threading.Thread(target=self.fetch_and_update, args=(full_refresh,), daemon=True)
         thread.start()
-
-        # Set a watchdog timer - if update doesn't complete in 30 seconds, re-enable button
-        self.root.after(30000, self.check_update_timeout)
-
-    def check_update_timeout(self):
-        """Check if an update is taking too long"""
-        if self.refresh_button['state'] == 'disabled':
-            self.refresh_button.config(state='normal')
-            self.status_bar.config(text="Update timed out - click Refresh to try again")
 
     def fetch_and_update(self, full_refresh=True):
         """Fetch data from Backblaze and update UI"""
@@ -237,18 +305,32 @@ class BackblazeStatusGUI:
             status_info = self.bz_client.get_status()
             testimony = self.bz_client.parse_host_testimony()
             pending_files = self.bz_client.get_pending_files() if full_refresh else None
+            work_queue = self.bz_client.get_work_queue(testimony)
 
-            # Schedule UI update on main thread
-            self.root.after(0, lambda: self.update_ui(status_info, pending_files, testimony))
+            self._events.put(('refresh', (status_info, pending_files, testimony,
+                                          dict(self.bz_client.pending_report), work_queue)))
 
         except Exception as e:
-            self.root.after(0, lambda: self.show_error(str(e)))
+            self._events.put(('refresh_error', str(e)))
 
-    def update_ui(self, status_info, pending_files, testimony=None):
+    def update_ui(self, status_info, pending_files, testimony=None, sample_report=None, work_queue=None):
         """Update UI elements with fetched data"""
         try:
-            if testimony:
-                self._testimony = testimony
+            upload_changed = any(
+                self._last_status_info.get(key) != status_info.get(key)
+                for key in ('current_file', 'current_file_name')
+            )
+            self._testimony = testimony or {}
+            self._last_status_info = status_info
+            if sample_report is not None:
+                self._sample_report = sample_report
+            if pending_files is not None:
+                self._sample_files = pending_files
+            if work_queue is not None:
+                self._work_files = (work_queue['files'] if work_queue.get('active') else [
+                    dict(entry, status='Saved snapshot (not live)') for entry in work_queue['files']
+                ])
+                self._work_report = work_queue
             if self.debug:
                 print(f"[DEBUG UI] Received status_info: {status_info}")
 
@@ -295,28 +377,241 @@ class BackblazeStatusGUI:
             # Update last updated time
             self.last_update_label.config(text=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
-            # Skip file list update if this was a status-only refresh (totals still refresh)
-            if pending_files is None:
-                self._update_pending_label()
-                return
-
-            self._all_files = pending_files
-            self._last_status_info = status_info
-            self._populate_tree()
-
-            if pending_files:
-                self.status_bar.config(text=f"Updated successfully at {datetime.now().strftime('%H:%M:%S')} - {len(pending_files)} file(s) found")
-                # Start fetching sizes asynchronously
-                self.fetch_file_sizes_async(pending_files)
+            self._update_reports()
+            self._select_source(rebuild=upload_changed)
+            errors = [report['error'] for report in (self._testimony, self._sample_report, self._work_report)
+                      if report.get('error')]
+            if errors:
+                self.show_error(' | '.join(errors))
             else:
-                self.status_bar.config(text=f"Updated at {datetime.now().strftime('%H:%M:%S')} - No pending files detected")
+                self.status_bar.config(text=f"Reports checked at {datetime.now().strftime('%H:%M:%S')}")
+            if pending_files:
+                self.fetch_file_sizes_async(pending_files)
 
         except Exception as e:
             self.show_error(f"Error updating UI: {str(e)}")
         finally:
             self.refresh_button.config(state='normal')
-            # Schedule next update
-            self.root.after(self.refresh_interval, self.update_status)
+            self._refresh_active = False
+            self._schedule_refresh()
+
+    @staticmethod
+    def _format_as_of(timestamp):
+        if timestamp is None:
+            return 'unavailable'
+        age = max(0, int(time.time() - timestamp))
+        if age >= 86400:
+            elapsed = f'{age // 86400}d {(age % 86400) // 3600}h'
+        elif age >= 3600:
+            elapsed = f'{age // 3600}h {(age % 3600) // 60}m'
+        elif age >= 60:
+            elapsed = f'{age // 60}m'
+        else:
+            elapsed = f'{age}s'
+        return f"{datetime.fromtimestamp(timestamp):%Y-%m-%d %H:%M:%S} ({elapsed} ago)"
+
+    def _update_reports(self):
+        totals = self._format_as_of(self._testimony.get('as_of'))
+        sample = self._format_as_of(self._sample_report.get('as_of'))
+        errors = [r['error'] for r in (self._testimony, self._sample_report) if r.get('error')]
+        text = f"Totals: {totals} | {self._testimony.get('source', 'source unavailable')}\nPath sample: {sample}"
+        if errors:
+            text += '\n' + ' | '.join(errors)
+        self.report_age_label.config(text=text, foreground='red' if errors else '')
+        self.volume_tree.delete(*self.volume_tree.get_children())
+        for volume in self._testimony.get('volumes', []):
+            if volume['included']:
+                analyzed = next((drive for drive in (self._analysis_result or {}).get('per_drive', [])
+                                 if drive['drive'] == volume['drive']), None)
+                self.volume_tree.insert('', tk.END, values=(
+                    volume['drive'], f"{volume['remaining_files']:,}",
+                    self.format_size(volume['remaining_bytes']),
+                    f"{analyzed['candidate_files']:,}" if analyzed else '-'))
+
+    def _select_source(self, event=None, rebuild=True):
+        previous_files = self._all_files
+        if self._selected_source != self.source_var.get():
+            self._page = 0
+            self._selected_source = self.source_var.get()
+            self.tree.delete(*self.tree.get_children())
+            self._tree_paths.clear()
+        if self.source_var.get() == 'Reconstructed candidates':
+            self._all_files = []
+            if self._analysis_result:
+                result = self._analysis_result
+                text = (f"Exclusion-filtered snapshot: {result['candidate_count']:,} candidates "
+                        f"({self.format_size(result['candidate_bytes'])}); analyzed "
+                        f"{self._format_as_of(result['as_of'])}.\n"
+                        f"Oldest finalized scan: {self._format_as_of(result['scan_oldest'])}. "
+                        f"Applied installed rules and user exclusions; "
+                        f"{sum(result.get('excluded_files', {}).values()):,} indexed files excluded. "
+                        "Not a live queue: newer changes may differ.")
+                reported = self._testimony.get('remaining_files')
+                if reported is not None:
+                    text += (f"\nBackblaze reports {reported:,} remaining; snapshot difference "
+                             f"{result['candidate_count'] - reported:+,}.")
+                reported_selected = self._testimony.get('selected_files')
+                if reported_selected is not None and result.get('selected_files') is not None:
+                    text += (f" Selected-file check: {result['selected_files']:,} reconstructed vs "
+                             f"{reported_selected:,} reported.")
+            else:
+                text = ('No exclusion-filtered snapshot yet. Choose Reconstruct backlog to build one. '
+                        'Old unfiltered results are no longer shown.')
+        elif self.source_var.get() == 'Backblaze work list':
+            self._all_files = self._work_files
+            report = self._work_report
+            if report.get('cleared_as_of') is not None:
+                text = ("No files queued: Backblaze's newer local scheduler report confirms "
+                        "0 files remaining.\n"
+                        f"Reported {self._format_as_of(report['cleared_as_of'])}; "
+                        "the saved work-list snapshot has been retired.")
+            elif report.get('as_of') is not None:
+                title = ("Backblaze's full work list" if report.get('active')
+                         else 'Saved Backblaze work-list snapshot (not live)')
+                text = (f"{title}: {len(self._work_files):,} files "
+                        f"({self.format_size(report.get('queued_bytes'))}). Exclusions already applied by Backblaze.\n"
+                        f"Generated {self._format_as_of(report['as_of'])}; "
+                        f"{report.get('completed_files', 0):,} completed entries removed using this batch's upload log.")
+                if not report.get('active'):
+                    text += '\nSaved snapshot only: the active work-list file is no longer present.'
+            else:
+                text = ('No complete Backblaze work list is currently available. It appears during backup cycles. '
+                        'Use the reported sample or run an exclusion-filtered reconstruction meanwhile.')
+            if report.get('error'):
+                text += '\n' + report['error']
+        else:
+            self._all_files = self._sample_files
+            capped = 'truncated by Backblaze' if self._sample_report.get('truncated') else 'not guaranteed complete'
+            text = (f"Backblaze report sample: {len(self._sample_files):,} paths ({capped}). "
+                    f"Written {self._format_as_of(self._sample_report.get('as_of'))}. "
+                    "Search covers only this sample, not the entire backlog.")
+        self.source_label.config(text=text)
+        if rebuild or previous_files != self._all_files:
+            self._populate_tree()
+        self._update_pending_label()
+
+    def _load_cached_worker(self):
+        try:
+            result = self._analyzer.load_cached(include_files=False) if self._analyzer else None
+            self._events.put(('cache_loaded', result))
+        except Exception as exc:
+            self._events.put(('cache_error', str(exc)))
+
+    def start_analysis(self):
+        if self._analysis_active or not self._analyzer:
+            return
+        self._analysis_active = True
+        self._analysis_cancel.clear()
+        self.analyze_button.config(state='disabled')
+        self.cancel_button.config(state='normal')
+        self.analysis_progress.start()
+        self.analysis_label.config(text="Analyzing local indexes; the first run may read many GB. Backblaze data is read-only.",
+                                   foreground='')
+        threading.Thread(target=self._analysis_worker, daemon=True).start()
+
+    def cancel_analysis(self):
+        self._analysis_cancel.set()
+        self.cancel_button.config(state='disabled')
+        self.analysis_label.config(text="Cancelling analysis; previous snapshot will be kept...")
+
+    def _analysis_worker(self):
+        last_progress = 0
+
+        def progress(text):
+            nonlocal last_progress
+            now = time.monotonic()
+            if now - last_progress >= 0.25:
+                self._events.put(('analysis_progress', text))
+                last_progress = now
+
+        try:
+            testimony = self.bz_client.parse_host_testimony()
+            if testimony.get('error'):
+                raise ValueError(testimony['error'])
+            result = self._analyzer.analyze(testimony.get('volumes', []), progress, self._analysis_cancel,
+                                            include_files=False)
+            self._events.put(('analysis_done', result))
+        except AnalysisCancelled as exc:
+            self._events.put(('analysis_cancelled', str(exc)))
+        except Exception as exc:
+            self._events.put(('analysis_error', str(exc)))
+
+    def _poll_events(self):
+        for _ in range(100):
+            try:
+                kind, value = self._events.get_nowait()
+            except queue.Empty:
+                break
+            if kind == 'refresh':
+                self.update_ui(*value)
+            elif kind == 'refresh_error':
+                self.show_error(value)
+                self.refresh_button.config(state='normal')
+                self._refresh_active = False
+                self._schedule_refresh()
+            elif kind == 'size':
+                self._update_file_size_in_tree(*value)
+            elif kind in ('candidate_page', 'candidate_error'):
+                self._query_active = False
+                generation, result = value
+                if self.source_var.get() != 'Reconstructed candidates':
+                    continue
+                if generation != self._query_generation:
+                    self._start_candidate_query()
+                    continue
+                if kind == 'candidate_error':
+                    self.page_label.config(text=f'Cannot load candidates: {result}')
+                    self.previous_page_button.config(state='disabled')
+                    self.next_page_button.config(state='disabled')
+                else:
+                    self._analysis_result = result['summary']
+                    self._page = result['page']
+                    self._select_source(rebuild=False)
+                    self._render_matches(result['files'], result['summary']['candidate_count'],
+                                         result['matches'])
+            elif kind in ('cache_loaded', 'cache_error'):
+                self.analyze_button.config(state='normal' if self._analyzer else 'disabled')
+                if kind == 'cache_error':
+                    self.analysis_label.config(text=f'Cannot load cached analysis: {value}', foreground='red')
+                else:
+                    self._analysis_result = value
+                    text = (f"Cached snapshot available: {value['candidate_count']:,} candidates. "
+                            "Select Reconstructed candidates to inspect; Reconstruct backlog updates the cache."
+                            if value else "Run analysis for an exclusion-filtered snapshot; existing upload history is reused.")
+                    self.analysis_label.config(text=text)
+                    self._select_source()
+            elif kind == 'analysis_progress':
+                if not self._analysis_cancel.is_set():
+                    self.analysis_label.config(text=value)
+            elif kind in ('analysis_done', 'analysis_cancelled', 'analysis_error'):
+                self._analysis_active = False
+                self.analysis_progress.stop()
+                self.analyze_button.config(state='normal')
+                self.cancel_button.config(state='disabled')
+                if kind == 'analysis_done':
+                    self._analysis_result = value
+                    self._update_reports()
+                    self.source_var.set('Reconstructed candidates')
+                    self.analysis_label.config(
+                        text=f"Analysis saved locally. {value['scanned_files']:,} indexed files compared; "
+                             f"{self.format_size(value['history_bytes_read'])} of history read.",
+                        foreground='')
+                    self._select_source()
+                else:
+                    prefix = 'Analysis failed: ' if kind == 'analysis_error' else ''
+                    self.analysis_label.config(text=prefix + value,
+                                               foreground='red' if kind == 'analysis_error' else '')
+        self._poll_after = self.root.after(100, self._poll_events)
+
+    def close(self):
+        self._analysis_cancel.set()
+        self.analysis_progress.stop()
+        self.root.after_cancel(self._poll_after)
+        if self._refresh_after is not None:
+            self.root.after_cancel(self._refresh_after)
+        if self._query_after is not None:
+            self.root.after_cancel(self._query_after)
+        self.root.destroy()
 
     def _format_pause_activity(self, status_info):
         """Describe an active pause: when it lifts and how long that is from now"""
@@ -346,30 +641,72 @@ class BackblazeStatusGUI:
 
     def _populate_tree(self):
         """Rebuild the tree from self._all_files, honouring the current search filter"""
+        if self.source_var.get() == 'Reconstructed candidates' and self._analysis_result:
+            self._query_generation += 1
+            if self._query_after is not None:
+                self.root.after_cancel(self._query_after)
+            self._query_after = self.root.after(250, self._start_candidate_query)
+            self.page_label.config(text='Loading candidate paths...')
+            return
+
         # Every whitespace-separated term must appear in the path (case-insensitive)
         terms = self.search_var.get().lower().split()
+        matches = [f for f in self._all_files if all(term in f['path'].lower() for term in terms)]
+        if self._sort_column:
+            def sort_key(file_info):
+                path = file_info['path']
+                if self._sort_column == 'size':
+                    size = file_info.get('size')
+                    return size if size is not None else self.file_size_cache.get(path, -1)
+                return (path if self._sort_column == 'filename' else file_info.get('status', '')).lower()
+            matches.sort(key=sort_key, reverse=self._sort_reverse)
 
-        status_info = self._last_status_info
-        current_uploading_file = status_info.get('current_file')
-        current_file_name = status_info.get('current_file_name', '')
+        self._render_matches(matches, len(self._all_files))
 
-        for item in self.tree.get_children():
-            self.tree.delete(item)
+    def _start_candidate_query(self):
+        if self._query_after is not None:
+            self.root.after_cancel(self._query_after)
+            self._query_after = None
+        if self._query_active or self.source_var.get() != 'Reconstructed candidates':
+            return
+        self._query_active = True
+        generation = self._query_generation
+        args = (tuple(self.search_var.get().lower().split()), self._sort_column,
+                self._sort_reverse, self._page, self.MAX_DISPLAY_ROWS)
+        threading.Thread(target=self._candidate_query_worker, args=(generation, args), daemon=True).start()
 
-        shown = 0
-        for file_info in self._all_files:
-            filename = file_info.get('path', 'Unknown')
-            if terms:
-                lowered = filename.lower()
-                if not all(term in lowered for term in terms):
-                    continue
+    def _candidate_query_worker(self, generation, args):
+        try:
+            result = self._analyzer.query_candidates(*args)
+            self._events.put(('candidate_page', (generation, result)))
+        except Exception as exc:
+            self._events.put(('candidate_error', (generation, str(exc))))
 
+    def _render_matches(self, matches, total, match_count=None):
+        paged = match_count is not None
+        count = match_count if paged else len(matches)
+        current_uploading_file = self._last_status_info.get('current_file')
+        current_file_name = self._last_status_info.get('current_file_name', '')
+        self.tree.delete(*self.tree.get_children())
+        self._tree_paths.clear()
+
+        pages = (count + self.MAX_DISPLAY_ROWS - 1) // self.MAX_DISPLAY_ROWS
+        self._page = min(max(0, self._page), max(0, pages - 1))
+        start = self._page * self.MAX_DISPLAY_ROWS
+        end = min(start + self.MAX_DISPLAY_ROWS, count)
+        self.previous_page_button.config(state='normal' if self._page else 'disabled')
+        self.next_page_button.config(state='normal' if self._page + 1 < pages else 'disabled')
+        self.page_label.config(text=f"Page {self._page + 1} of {pages} | Rows {start + 1:,}-{end:,} of {count:,}"
+                               if count else 'No matching paths')
+
+        for file_info in (matches if paged else matches[start:end]):
+            filename = file_info['path']
             # Use cached size if available, otherwise use what we have
             cached_size = self.file_size_cache.get(filename)
             current_size = file_info.get('size')
 
             # Prefer cached size if current is None; cache the file_info size if present
-            if current_size is not None:
+            if current_size is not None and self.source_var.get() == 'Backblaze sample':
                 self.file_size_cache[filename] = current_size
             display_size = current_size if current_size is not None else cached_size
             size_str = self.format_size(display_size)
@@ -386,29 +723,35 @@ class BackblazeStatusGUI:
                 else:
                     file_status = '⬆ Uploading now'
 
-            self.tree.insert('', tk.END, values=(filename, size_str, file_status))
-            shown += 1
+            item = self.tree.insert('', tk.END, values=(filename, size_str, file_status))
+            self._tree_paths[filename] = item
 
-        total = len(self._all_files)
         if not total:
-            self.tree.insert('', tk.END, values=('No pending backup files found or unable to access Backblaze data', '-', 'N/A'))
+            self.tree.insert('', tk.END, values=('No paths available in this source; see source details above', '-', 'N/A'))
             self.filter_label.config(text="")
-        elif not shown:
+        elif not count:
             self.tree.insert('', tk.END, values=(f'No files match "{self.search_var.get()}"', '-', 'N/A'))
             self.filter_label.config(text=f"0 of {total}")
-        elif terms:
-            self.filter_label.config(text=f"{shown} of {total}")
+        elif self.search_var.get().strip():
+            self.filter_label.config(text=f"{count:,} of {total:,}")
         else:
             self.filter_label.config(text="")
 
         self._update_pending_label()
 
-        # Re-apply sort if one is active
-        self._apply_sort()
+    def _on_search_changed(self, *_):
+        self._page = 0
+        self._populate_tree()
+
+    def _change_page(self, delta):
+        self._page += delta
+        self._populate_tree()
 
     def manual_refresh(self):
         """Manually trigger a refresh"""
-        self.update_status()
+        self.update_status(force=True)
+        if self.source_var.get() == 'Reconstructed candidates' and self._analysis_result:
+            self._populate_tree()
 
     def fetch_file_sizes_async(self, pending_files):
         """Fetch file sizes asynchronously in background thread"""
@@ -426,15 +769,11 @@ class BackblazeStatusGUI:
                 file_path = file_info.get('path')
                 if file_path:
                     # Check if we need to fetch (no size or not in cache)
-                    if file_info.get('size') is None or file_path not in self.file_size_cache:
+                    if file_info.get('size') is None:
                         try:
-                            import os
                             if os.path.exists(file_path):
                                 size = os.path.getsize(file_path)
-                                # Update cache
-                                self.file_size_cache[file_path] = size
-                                # Update UI on main thread (pass path, not index, so sorting doesn't misplace it)
-                                self.root.after(0, self._update_file_size_in_tree, file_path, size)
+                                self._events.put(('size', (file_path, size)))
                         except:
                             # If we can't get size, just skip it
                             pass
@@ -443,52 +782,31 @@ class BackblazeStatusGUI:
 
     def _update_file_size_in_tree(self, file_path, size_bytes):
         """Update the size column for the tree item matching file_path"""
-        try:
-            for item_id in self.tree.get_children():
-                if self.tree.set(item_id, 'filename') == file_path:
-                    values = self.tree.item(item_id, 'values')
-                    if len(values) >= 3:
-                        self.tree.item(item_id, values=(values[0], self.format_size(size_bytes), values[2]))
-                        self._update_pending_label()
-                    break
-        except:
-            pass  # Silently ignore errors if tree has been cleared
+        self.file_size_cache[file_path] = size_bytes
+        if self.source_var.get() == 'Backblaze sample':
+            item_id = self._tree_paths.get(file_path)
+            if item_id:
+                self.tree.set(item_id, 'size', self.format_size(size_bytes))
+            self._apply_sort()
 
     def _update_pending_label(self):
         """Update the Total Pending label with the real backlog size
 
-        Prefers Backblaze's own totals from bzhost_testimony_x.xml — these cover the whole
-        backlog, whereas bzlist_filesremaining.txt is only a truncated sample of it. Falls
-        back to summing what we can see if the testimony file is unavailable.
+        Only Backblaze's totals are authoritative; neither source's row count replaces them.
         """
         remaining = self._testimony.get('remaining_files')
-        sample = len(self._all_files)
 
         if remaining is not None:
-            total_bytes = self._testimony.get('remaining_bytes') or 0
+            total_bytes = self._testimony.get('remaining_bytes')
             text = f"{remaining:,} files ({self.format_size(total_bytes)})"
-            if sample and sample < remaining:
-                text += f" — listing {sample}"
             self.pending_label.config(text=text)
             return
 
-        # No testimony: fall back to the visible sample, flagged as a lower bound
-        total = 0
-        has_unknown = False
-        for file_info in self._all_files:
-            size = self.file_size_cache.get(file_info.get('path'))
-            if size is not None:
-                total += size
-            else:
-                has_unknown = True
-
-        truncated = getattr(self.bz_client, 'list_truncated', False)
-        count_str = f"{sample}+" if truncated else str(sample)
-        prefix = '~' if (has_unknown or truncated) else ''
-        self.pending_label.config(text=f"{count_str} files ({prefix}{self.format_size(total)})")
+        self.pending_label.config(text=f"Unavailable (report sample contains {len(self._sample_files):,} paths)")
 
     def _sort_tree(self, col):
         """Sort the file list by the given column, toggling direction on repeated clicks"""
+        self._page = 0
         if self._sort_column == col:
             self._sort_reverse = not self._sort_reverse
         else:
@@ -503,7 +821,7 @@ class BackblazeStatusGUI:
             else:
                 self.tree.heading(c, text=label)
 
-        self._apply_sort()
+        self._populate_tree()
 
     def _apply_sort(self):
         """Re-apply the current sort order to the tree"""

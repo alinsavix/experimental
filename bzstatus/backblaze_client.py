@@ -11,6 +11,9 @@ import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from backlog_analysis import scan_indexes
+from work_queue import BackblazeWorkQueue
+
 
 class BackblazeClient:
     debug_mode = False  # Class variable for debug mode
@@ -24,6 +27,18 @@ class BackblazeClient:
         self.bz_executable = self.find_bz_executable()
         self.bz_data_path = self.find_bz_data_path()
         self.list_truncated = False  # True when Backblaze truncated the pending list
+        self.pending_report = {}
+        self._work_queue = BackblazeWorkQueue(self.bz_data_path) if self.bz_data_path else None
+
+    def get_work_queue(self, totals=None):
+        if self._work_queue is None:
+            return {'files': [], 'active': False, 'error': 'Backblaze data directory was not found.'}
+        try:
+            return self._work_queue.read(totals)
+        except (OSError, ValueError) as exc:
+            result = dict(self._work_queue._result or {'files': []})
+            result.update(active=False, error=f'Cannot read full Backblaze work list: {exc}')
+            return result
 
     def find_bz_executable(self):
         """Find Backblaze CLI executable"""
@@ -196,12 +211,7 @@ class BackblazeClient:
         return info
 
     def parse_host_testimony(self):
-        """Parse bzhost_testimony_x.xml for Backblaze's authoritative backlog totals.
-
-        This is the file behind the numbers in Backblaze's own UI: bzserv computes the
-        backlog during its scan pass (filelist vs. upload history) and rolls it up here,
-        per volume and overall. It carries the counts only — not the paths.
-        """
+        """Read scheduler totals, falling back to the exported host testimony."""
         info = {}
 
         try:
@@ -214,9 +224,10 @@ class BackblazeClient:
                     print(f"[DEBUG] bzhost_testimony_x.xml not found at {path}")
                 return info
 
-            host = ET.parse(path).getroot().find('host_testimony')
+            root = ET.parse(path).getroot()
+            host = root.find('host_testimony')
             if host is None:
-                return info
+                raise ValueError('host_testimony element is missing')
 
             def as_int(attr):
                 try:
@@ -229,11 +240,61 @@ class BackblazeClient:
             info['selected_files'] = as_int('tot_sel_for_backup_numfiles')
             info['selected_bytes'] = as_int('tot_sel_for_backup_numbytes')
             info['as_of'] = os.path.getmtime(path)
+            info['source'] = 'bzhost_testimony_x.xml (exported totals)'
+            indexes = scan_indexes(self.bz_data_path)
+            info['volumes'] = []
+            for volume in root.iter('bzvolume'):
+                guid = volume.get('bzVolumeGuid', '')
+                mount_hex = volume.get('mountPointNameHex', '')
+                name = bytes.fromhex(mount_hex).decode('utf-8') if mount_hex else guid
+                drive = indexes[guid][1] if guid in indexes else name
+                info['volumes'].append({
+                    'guid': guid,
+                    'drive': drive,
+                    'included': volume.get('vol_is_included_in_backup') == 'true',
+                    'remaining_files': int(volume.get('pervol_remaining_files_numfiles', '0')),
+                    'remaining_bytes': int(volume.get('pervol_remaining_files_numbytes', '0')),
+                    'selected_files': (int(volume.attrib['pervol_sel_for_backup_numfiles'])
+                                       if 'pervol_sel_for_backup_numfiles' in volume.attrib else None),
+                    'selected_bytes': (int(volume.attrib['pervol_sel_for_backup_numbytes'])
+                                       if 'pervol_sel_for_backup_numbytes' in volume.attrib else None),
+                })
+
+            reports = Path(self.bz_data_path) / 'bzdata' / 'bzreports'
+            for name, tag, file_attr, byte_attr, prefix, output_prefix in (
+                ('bzstat_remainingbackup.xml', 'remaining', 'remainingnumfilesforbackup',
+                 'remainingnumbytesforbackup', 'pervol_remaining_files_', 'remaining'),
+                ('bzstat_totalbackup.xml', 'totals', 'totnumfilesforbackup',
+                 'totnumbytesforbackup', 'pervol_sel_for_backup_', 'selected'),
+            ):
+                report_path = reports / name
+                if not report_path.exists():
+                    continue
+                report = ET.parse(report_path).getroot()
+                totals = report.find(tag)
+                if totals is None:
+                    raise ValueError(f'{tag} element is missing in {name}')
+                info[output_prefix + '_files'] = int(totals.attrib[file_attr])
+                info[output_prefix + '_bytes'] = int(totals.attrib[byte_attr])
+                info[output_prefix + '_as_of'] = report_path.stat().st_mtime
+                if output_prefix == 'remaining':
+                    info['as_of'] = info['remaining_as_of']
+                    info['source'] = name + ' (local scheduler)'
+                values = {volume.attrib['bzVolumeGuid']: volume for volume in report.iter('bzvolume')}
+                for volume in info['volumes']:
+                    if not volume['included']:
+                        continue
+                    if volume['guid'] not in values:
+                        raise ValueError(f'Selected volume {volume["drive"]} is missing in {name}')
+                    node = values[volume['guid']]
+                    volume[output_prefix + '_files'] = int(node.attrib[prefix + 'numfiles'])
+                    volume[output_prefix + '_bytes'] = int(node.attrib[prefix + 'numbytes'])
 
             if self.debug_mode:
                 print(f"[DEBUG] testimony: {info['remaining_files']} files remaining")
 
         except Exception as e:
+            info = {'error': f'Cannot read Backblaze totals: {e}'}
             if self.debug_mode:
                 print(f"[DEBUG] Error parsing bzhost_testimony_x.xml: {e}")
 
@@ -357,75 +418,20 @@ class BackblazeClient:
         return None
 
     def get_pending_files(self):
-        """Get list of files pending backup"""
-        pending_files = []
+        """Read only Backblaze's reported sample, not speculative log/CLI matches."""
         self.list_truncated = False
-
+        self.pending_report = {}
         try:
-            if self.bz_data_path:
-                # Priority 1: Backblaze's own files remaining report (most accurate!)
-                files_remaining = os.path.join(self.bz_data_path, 'bzdata', 'bzreports', 'bzlist_filesremaining.txt')
-                if os.path.exists(files_remaining):
-                    if self.debug_mode:
-                        print(f"[DEBUG] Reading pending files from: {files_remaining}")
-                    pending_files = self.parse_pending_files(files_remaining)
-                    if pending_files:
-                        if self.debug_mode:
-                            print(f"[DEBUG] Found {len(pending_files)} files from bzlist_filesremaining.txt")
-                        return pending_files
-
-                # Priority 2: Look for explicit todo/pending file lists
-                todo_file = os.path.join(self.bz_data_path, 'bzdata', 'bzbackup', 'bz_todo.txt')
-
-                # Check multiple possible locations for pending files
-                possible_files = [
-                    todo_file,
-                    os.path.join(self.bz_data_path, 'bzdata', 'bzbackup', 'bz_pending.txt'),
-                    os.path.join(self.bz_data_path, 'bzdata', 'bzbackup', 'bz_filestodo.txt'),
-                    os.path.join(self.bz_data_path, 'bzdata', 'bzbackup', 'bztodo.txt'),
-                ]
-
-                for file_path in possible_files:
-                    if os.path.exists(file_path):
-                        if self.debug_mode:
-                            print(f"[DEBUG] Trying to read pending files from: {file_path}")
-                        pending_files = self.parse_pending_files(file_path)
-                        if pending_files:
-                            if self.debug_mode:
-                                print(f"[DEBUG] Found {len(pending_files)} files from {os.path.basename(file_path)}")
-                            return pending_files
-
-                # Priority 2: Try Backblaze CLI
-                if self.debug_mode:
-                    print("[DEBUG] Trying Backblaze CLI...")
-                pending_files = self.get_files_via_cli()
-                if pending_files:
-                    if self.debug_mode:
-                        print(f"[DEBUG] Found {len(pending_files)} files from CLI")
-                    return pending_files
-
-                # Priority 3: Try to find recently modified files from log (limited)
-                if self.debug_mode:
-                    print("[DEBUG] Trying to parse log files...")
-                pending_files = self.get_files_from_logs()
-                if pending_files:
-                    if self.debug_mode:
-                        print(f"[DEBUG] Found {len(pending_files)} files from logs")
-                    return pending_files
-
-                # Last resort: Parse database files (WARNING: may return too many files)
-                # Only use this if nothing else works
-                # pending_files = self.parse_bz_database()
-
-                if self.debug_mode:
-                    print("[DEBUG] No pending files found from any source")
-
-        except Exception as e:
-            if self.debug_mode:
-                print(f"[DEBUG] Error in get_pending_files: {e}")
-            pass
-
-        return pending_files
+            if not self.bz_data_path:
+                raise FileNotFoundError('Backblaze data directory was not found.')
+            path = os.path.join(self.bz_data_path, 'bzdata', 'bzreports', 'bzlist_filesremaining.txt')
+            self.pending_report['as_of'] = os.path.getmtime(path)
+            files = self.parse_pending_files(path)
+            self.pending_report['truncated'] = self.list_truncated
+            return files
+        except (OSError, UnicodeError) as exc:
+            self.pending_report['error'] = f'Cannot read pending sample: {exc}'
+            return []
 
     def get_files_via_cli(self):
         """Try to get file list using Backblaze CLI"""
@@ -565,25 +571,18 @@ class BackblazeClient:
     def parse_pending_files(self, file_path):
         """Parse file containing list of pending files"""
         files = []
-        try:
-            with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-                for line in f:
-                    line = line.strip()
-                    if line == self.MORE_FILES_MARKER:
-                        # Not a real entry — Backblaze capped the report here
-                        self.list_truncated = True
-                        if self.debug_mode:
-                            print(f"[DEBUG] {os.path.basename(file_path)} is truncated by Backblaze")
-                        continue
-                    # Filter out Backblaze's own directories
-                    if line and 'ProgramData\\Backblaze' not in line and 'Program Files' not in line:
-                        files.append({
-                            'path': line,
-                            'size': None,
-                            'status': 'Pending'
-                        })
-        except:
-            pass
+        with open(file_path, 'r', encoding='utf-8-sig') as f:
+            for line in f:
+                line = line.rstrip('\r\n')
+                if line == self.MORE_FILES_MARKER:
+                    self.list_truncated = True
+                    continue
+                if line:
+                    files.append({
+                        'path': line,
+                        'size': None,
+                        'status': 'Reported pending'
+                    })
         return files
 
     def get_mock_pending_files(self):
