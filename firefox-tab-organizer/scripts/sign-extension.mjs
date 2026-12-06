@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sourceDir = path.join(root, "extension");
 const artifactsDir = path.join(root, "artifacts", "amo");
+const amoMetadataPath = path.join(root, "amo-metadata.json");
 const channel = process.env.AMO_CHANNEL ?? "unlisted";
 const install = process.argv.includes("--install");
 
@@ -23,6 +24,7 @@ const args = [
   "sign",
   "--source-dir", sourceDir,
   "--artifacts-dir", artifactsDir,
+  "--amo-metadata", amoMetadataPath,
   "--channel", channel,
   "--approval-timeout", "600000",
 ];

@@ -121,6 +121,9 @@ The file is ignored by Git. Double-click `sign-extension.cmd`, or run:
 .\sign-extension.cmd
 ```
 
+The signing script sends `amo-metadata.json` to AMO so the version is marked
+GPL-3.0-only. Firefox does not support a license field in `manifest.json`.
+
 This uploads the extension to AMO using the unlisted channel, waits for the
 signed XPI, saves it under `artifacts\amo`, and opens it in Firefox for the
 final Add confirmation. To submit a listed/public version:
@@ -200,6 +203,11 @@ recovery path.
 - `tabs_move_to_new_window`: opens a window with selected tabs; pinned tabs appear first
 - `tabs_focus`: activates a tab
 - `tabs_snapshot`: saves all non-private tabs
+
+## License
+
+The Firefox extension, native host, and Codex plugin are licensed under
+GPL-3.0-only. See `LICENSE`; the extension package also contains a copy.
 
 ## Uninstall
 

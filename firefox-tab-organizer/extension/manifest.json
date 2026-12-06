@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "WWP Tab Organizer Bridge",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "description": "Exposes structured, review-first tab management to a local MCP server.",
   "permissions": ["tabs", "tabGroups", "nativeMessaging"],
   "background": {

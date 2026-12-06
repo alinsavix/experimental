@@ -1,13 +1,13 @@
 {
   "name": "firefox-tab-organizer",
-  "version": "0.1.1+codex.20261206",
+  "version": "0.1.2+codex.20261206",
   "description": "Review-first Firefox tab inventory, grouping, navigation, and cleanup for Codex.",
   "author": {
     "name": "Lupine",
     "url": "https://github.com/alinsavix"
   },
   "repository": "https://github.com/alinsavix/experimental",
-  "license": "MIT",
+  "license": "GPL-3.0-only",
   "keywords": [
     "firefox",
     "tabs",
