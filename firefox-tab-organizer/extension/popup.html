@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Firefox Tab Organizer</title>
+    <style>
+      :root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+      body { margin: 0; min-width: 290px; padding: 16px; }
+      h1 { font-size: 16px; margin: 0 0 12px; }
+      #status { font-weight: 650; }
+      #detail { margin: 8px 0 0; opacity: .8; overflow-wrap: anywhere; }
+      .ok { color: #2e9b55; }
+      .bad { color: #d94b4b; }
+    </style>
+  </head>
+  <body>
+    <h1>Firefox Tab Organizer</h1>
+    <div id="status">Checking…</div>
+    <p id="detail"></p>
+    <script src="popup.js"></script>
+  </body>
+</html>

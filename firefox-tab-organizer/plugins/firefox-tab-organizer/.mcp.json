@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "firefox_tabs": {
+      "command": "node",
+      "args": [
+        "./dist/mcp-server.mjs"
+      ],
+      "cwd": "."
+    }
+  }
+}

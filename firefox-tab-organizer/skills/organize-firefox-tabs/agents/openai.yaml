@@ -1,0 +1,4 @@
+interface:
+  display_name: "Firefox Tab Organizer"
+  short_description: "Safely organize live Firefox tabs"
+  default_prompt: "Use $organize-firefox-tabs to analyze and safely organize my Firefox tabs."

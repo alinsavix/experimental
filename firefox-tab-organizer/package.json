@@ -1,0 +1,27 @@
+{
+  "name": "firefox-tab-organizer",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "description": "Review-first Firefox tab management exposed to Codex over MCP.",
+  "scripts": {
+    "start": "node src/mcp-server.mjs",
+    "configure": "node scripts/generate-config.mjs",
+    "preflight": "node scripts/preflight.mjs",
+    "test": "node --test",
+    "sign:extension": "node scripts/sign-extension.mjs",
+    "install:native-host": "node scripts/install-native-host.mjs",
+    "uninstall:native-host": "node scripts/uninstall-native-host.mjs",
+    "build": "node scripts/build-plugin.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
+    "zod": "3.25.76"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.1"
+  }
+}

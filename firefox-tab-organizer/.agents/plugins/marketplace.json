@@ -1,0 +1,20 @@
+{
+  "name": "lupine",
+  "interface": {
+    "displayName": "Lupine"
+  },
+  "plugins": [
+    {
+      "name": "firefox-tab-organizer",
+      "source": {
+        "source": "local",
+        "path": "./plugins/firefox-tab-organizer"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

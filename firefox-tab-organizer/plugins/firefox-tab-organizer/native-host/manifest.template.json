@@ -1,0 +1,7 @@
+{
+  "name": "org.lupine.firefox_tab_organizer_bridge",
+  "description": "Local bridge between Firefox tabs and the Firefox Tab Organizer MCP server",
+  "path": "__HOST_PATH__",
+  "type": "stdio",
+  "allowed_extensions": ["tab-organizer-bridge@firefox.lupine.org"]
+}

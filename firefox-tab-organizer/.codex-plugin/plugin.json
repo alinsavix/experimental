@@ -1,0 +1,36 @@
+{
+  "name": "firefox-tab-organizer",
+  "version": "0.1.1+codex.20261206",
+  "description": "Review-first Firefox tab inventory, grouping, navigation, and cleanup for Codex.",
+  "author": {
+    "name": "Lupine",
+    "url": "https://github.com/alinsavix"
+  },
+  "repository": "https://github.com/alinsavix/experimental",
+  "license": "MIT",
+  "keywords": [
+    "firefox",
+    "tabs",
+    "productivity",
+    "browser",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Firefox Tab Organizer",
+    "shortDescription": "Safely organize your live Firefox tabs",
+    "longDescription": "Connect Codex to a signed Firefox extension for local, review-first tab inventory, analysis, grouping, navigation, movement, snapshots, and approved cleanup.",
+    "developerName": "Lupine",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Analyze my Firefox tabs without changing anything.",
+      "Find duplicate tabs and propose a cleanup plan.",
+      "Organize my Firefox tabs into topical groups."
+    ]
+  }
+}
