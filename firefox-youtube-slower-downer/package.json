@@ -1,0 +1,20 @@
+{
+  "name": "youtube-slower-downer",
+  "version": "0.1.1",
+  "license": "GPL-3.0-only",
+  "private": true,
+  "type": "module",
+  "description": "A self-contained Firefox extension that disables YouTube hold-to-speed-up gestures.",
+  "scripts": {
+    "test": "node --test",
+    "lint": "web-ext lint --source-dir extension --warnings-as-errors",
+    "build": "web-ext build --source-dir extension --artifacts-dir artifacts --overwrite-dest",
+    "sign:extension": "node scripts/sign-extension.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "web-ext": "9.4.0"
+  }
+}

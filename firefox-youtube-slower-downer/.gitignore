@@ -1,0 +1,5 @@
+node_modules/
+artifacts/
+*.xpi
+.amo-credentials.json
+extension/.amo-upload-uuid
